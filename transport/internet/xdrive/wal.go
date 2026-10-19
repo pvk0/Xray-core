@@ -24,6 +24,11 @@ const (
 	commitSuffix   = ".commit"
 	walCommitMagic = "XDWALC01"
 	walCommitBytes = 8 + 8 + sha256.Size
+
+	// abortSeq names the marker a closing listener leaves in the downlink of
+	// each of its sessions, so that the client stops writing into a session
+	// that no one reads any more
+	abortSeq = 999999999
 )
 
 func requiresWALCommit(storage Storage) bool {
@@ -274,6 +279,21 @@ func (w *walWriter) upload(seq int64, chunk []byte) {
 	}
 }
 
+// written reports whether any segment was handed to the storage
+func (w *walWriter) written() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.seq > 0
+}
+
+func (w *walWriter) fail(err error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.err == nil {
+		w.err = err
+	}
+}
+
 func (w *walWriter) Close() error {
 	w.closeOnce.Do(func() {
 		w.mu.Lock()
@@ -433,6 +453,10 @@ func (r *walReader) poll() (advanced, eof bool, err error) {
 			continue
 		}
 		pending[seq] = entry
+	}
+
+	if entry, ok := pending[abortSeq]; ok && strings.HasSuffix(entry.Name, errSuffix) {
+		return advanced, false, errors.New("the peer aborted the session")
 	}
 
 	for {

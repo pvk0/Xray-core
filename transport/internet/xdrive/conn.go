@@ -4,10 +4,12 @@ import (
 	"context"
 	"io"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 )
 
@@ -50,8 +52,10 @@ type chunkReader interface {
 
 func newConn(ctx context.Context, storage Storage, writePrefix, readPrefix string, p params, discard bool, onClose func()) *Conn {
 	c := baseConn(ctx, onClose)
-	c.writer = newWALWriter(c.ctx, storage, writePrefix, p)
+	w := newWALWriter(c.ctx, storage, writePrefix, p)
+	c.writer = w
 	c.reader = newWALReader(c.ctx, storage, readPrefix, p, discard)
+	go c.watchPeer(w, storage, writePrefix, 2*p.holeTimeout)
 	return c
 }
 
@@ -67,6 +71,42 @@ func baseConn(ctx context.Context, onClose func()) *Conn {
 	return &Conn{
 		ctx: ctx, fail: fail, onClose: onClose, closing: make(chan struct{}),
 		readDeadline: newPipeDeadline(), writeDeadline: newPipeDeadline(),
+	}
+}
+
+// watchPeer ends the connection when the oldest segment it wrote stays unread
+// for limit: the peer is gone without a word (killed, or its listener was
+// replaced), and writing on would only fill the storage
+func (c *Conn) watchPeer(w *walWriter, storage Storage, prefix string, limit time.Duration) {
+	stuck, since := int64(-1), time.Time{}
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-time.After(limit / 4):
+		}
+		if !w.written() {
+			continue
+		}
+		listed, err := storage.List(c.ctx, prefix)
+		if err != nil {
+			continue
+		}
+		oldest := int64(-1)
+		for _, entry := range listed {
+			if seq, ok := parseEntry(entry.Name); ok && strings.HasSuffix(entry.Name, segSuffix) && (oldest < 0 || seq < oldest) {
+				oldest = seq
+			}
+		}
+		switch {
+		case oldest < 0:
+			stuck = -1
+		case oldest != stuck:
+			stuck, since = oldest, time.Now()
+		case time.Since(since) >= limit:
+			c.fail(errors.New("the peer has not read segment ", oldest, " for ", limit))
+			return
+		}
 	}
 }
 

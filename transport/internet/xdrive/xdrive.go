@@ -27,6 +27,8 @@ const (
 	streamsDir   = "streams"
 	uplinkDir    = "c2s"
 	downlinkDir  = "s2c"
+
+	abortTimeout = 10 * time.Second
 )
 
 func newSessionID() string {
@@ -184,6 +186,9 @@ type Listener struct {
 	loopWG        sync.WaitGroup
 	closeOnce     sync.Once
 	closeErr      error
+
+	activeMu sync.Mutex
+	active   map[string]struct{} // sessions this listener accepted, for abort markers
 }
 
 type seenAnnouncement struct {
@@ -223,6 +228,7 @@ func Serve(ctx context.Context, address net.Address, port net.Port, streamSettin
 		handled:       make(map[string]time.Time),
 		announcements: make(map[string]seenAnnouncement),
 		claimant:      newSessionID(),
+		active:        make(map[string]struct{}),
 	}
 
 	listener.loopWG.Go(func() { listener.acceptLoop(ctx) })
@@ -344,14 +350,27 @@ func (l *Listener) accept(logCtx context.Context, id string, listed Entry, expir
 		}
 		if r != nil && err == nil && admit.Err() == nil && time.Now().Before(expires) {
 			errors.LogInfo(logCtx, "accepted session ", id, " in ", len(r.Down.Slots), " slots")
-			return newSlotConn(l.ctx, slots, r.Down, r.Up, l.params, r.First, nil, release), nil
+			return newSlotConn(l.ctx, slots, r.Down, r.Up, l.params, r.First, nil, l.closing(id, release)), nil
 		}
 	} else if admit.Err() == nil && time.Now().Before(expires) {
 		errors.LogInfo(logCtx, "accepted session ", id)
-		return newConn(l.ctx, storage.(Storage), downlinkPrefix(id), uplinkPrefix(id), l.params, true, release), nil
+		return newConn(l.ctx, storage.(Storage), downlinkPrefix(id), uplinkPrefix(id), l.params, true, l.closing(id, release)), nil
 	}
 	release()
 	return nil, err
+}
+
+// closing tracks the session as active until its connection is done
+func (l *Listener) closing(id string, release func()) func() {
+	l.activeMu.Lock()
+	l.active[id] = struct{}{}
+	l.activeMu.Unlock()
+	return func() {
+		l.activeMu.Lock()
+		delete(l.active, id)
+		l.activeMu.Unlock()
+		release()
+	}
 }
 
 func (l *Listener) drop(logCtx context.Context, entries []announcementCleanup) {
@@ -388,6 +407,30 @@ func (l *Listener) drop(logCtx context.Context, entries []announcementCleanup) {
 	})
 }
 
+// listDeleter covers storages that only need object listing and removal
+type listDeleter interface {
+	Delete(ctx context.Context, name string) error
+	List(ctx context.Context, prefix string) ([]Entry, error)
+}
+
+// deleteSession removes the objects of both directions one by one before the
+// session itself: a storage that flattens names keeps no folder whose removal
+// would take them along
+func deleteSession(ctx context.Context, storage listDeleter, session string) error {
+	for _, prefix := range []string{uplinkPrefix(session), downlinkPrefix(session)} {
+		listed, err := storage.List(ctx, prefix)
+		if err != nil {
+			return err
+		}
+		for _, entry := range listed {
+			if err := storage.Delete(ctx, prefix+"/"+entry.Name); err != nil {
+				return err
+			}
+		}
+	}
+	return storage.Delete(ctx, sessionPrefix(session))
+}
+
 func (l *Listener) collectLoop(logCtx context.Context) {
 	for sleepContext(l.ctx, l.sessionTTL) == nil {
 		if drive, ok := l.storage.backend.(*driveStorage); ok && drive.cooling() {
@@ -411,7 +454,7 @@ func (l *Listener) collectLoop(logCtx context.Context) {
 			last, seen := l.idle.Swap(id, sweep)
 			expired := seen && last != sweep // Idle on two consecutive, TTL-spaced sweeps.
 			if expired {
-				if err := l.storage.backend.Delete(l.ctx, sessionPrefix(id)); err != nil {
+				if err := deleteSession(l.ctx, l.storage, id); err != nil {
 					errors.LogWarningInner(logCtx, err, "failed to collect ", id)
 				} else {
 					l.idle.Delete(id)
@@ -437,6 +480,34 @@ func (l *Listener) Addr() net.Addr {
 
 func (l *Listener) Close() error {
 	l.closeOnce.Do(func() {
+		l.activeMu.Lock()
+		sessions := make([]string, 0, len(l.active))
+		for session := range l.active {
+			sessions = append(sessions, session)
+		}
+		l.activeMu.Unlock()
+
+		// the sessions die with the listener, and their clients learn it from
+		// the marker instead of writing into them until the peer watch gives up
+		ctx, cancel := context.WithTimeout(context.Background(), abortTimeout)
+		var wg sync.WaitGroup
+		for _, session := range sessions {
+			wg.Add(1)
+			go func(session string) {
+				defer wg.Done()
+				scoped, release, err := l.storage.session(session)
+				if err != nil {
+					return
+				}
+				defer release()
+				if store, ok := scoped.(Storage); ok {
+					store.Put(ctx, objectName(downlinkPrefix(session), abortSeq, errSuffix), nil)
+				}
+			}(session)
+		}
+		wg.Wait()
+		cancel()
+
 		l.cancel()
 		l.loopWG.Wait()
 		l.closeErr = l.storage.release("")
