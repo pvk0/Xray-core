@@ -64,6 +64,9 @@ type storageTemplate struct {
 	Delete      opTemplate    `json:"delete"`
 	List        opTemplate    `json:"list"`
 	Retry       retryTemplate `json:"retry"`
+	// StallTimeoutMs ends and retries a request that makes no progress for
+	// that long, 0 keeps driveTimeout
+	StallTimeoutMs int `json:"stallTimeoutMs"`
 
 	names *regexp.Regexp
 }
@@ -141,12 +144,17 @@ func newTemplateStorage(streamSettings *internet.MemoryStreamConfig, config *Con
 		conc = maxTemplateConcurrency
 	}
 
+	stall := driveTimeout
+	if tmpl.StallTimeoutMs > 0 {
+		stall = time.Duration(tmpl.StallTimeoutMs) * time.Millisecond
+	}
+
 	h1Hosts := new(sync.Map)
-	client := newServiceClient(context.Background(), h1Hosts, streamSettings, driveTimeout, conc)
+	client := newServiceClient(context.Background(), h1Hosts, streamSettings, stall, conc)
 	return &templateStorage{
 		templateShared: &templateShared{
 			conns: newConnPool(config.Xmux, 0, func(connCtx context.Context) *http.Client {
-				return newServiceClient(connCtx, h1Hosts, streamSettings, driveTimeout, conc)
+				return newServiceClient(connCtx, h1Hosts, streamSettings, stall, conc)
 			}),
 			tmpl:        tmpl,
 			tokenClient: client,
