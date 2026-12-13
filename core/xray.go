@@ -69,6 +69,9 @@ func (s *Instance) Router() *router.Router             { return s.router }
 func (s *Instance) OutboundManager() *outbound.Manager { return s.outbound }
 func (s *Instance) Logger() *log.Instance              { return s.logger }
 
+// Stats exposes the stats manager to embedders, such as the Android library
+func (s *Instance) Stats() *stats.Instance { return s.stats }
+
 func (s *Instance) proxyDependencies() proxy.Dependencies {
 	var dispatch routing.Dispatcher
 	if s.dispatcher != nil {
